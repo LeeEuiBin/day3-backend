@@ -1,59 +1,124 @@
-// server.js — 방명록 API 서버 (완성본)
-
 import express from "express";
 import cors from "cors";
-import pool from "./db.js"; // db.js가 만들어둔 DB 연결 통로
+import pool from "./db.js";
 
 const app = express();
 
+// Vercel 프론트엔드와 연결하기 위한 CORS 설정
 app.use(cors());
-
-// POST로 오는 JSON body를 읽게 해주는 미들웨어
-// 이 줄이 없으면? → req.body가 undefined → Day 2에서 봤던 TypeError
 app.use(express.json());
 
-// [GET /messages] 방명록 전체 목록
+// 헬스체크 (Render 서버 정상 작동 확인용)
+app.get("/", (req, res) => {
+  res.send("Guestbook API is running!");
+});
+
+// 1. 게시글 목록 조회 (검색 및 정렬)
 app.get("/messages", async (req, res) => {
-  // 최신 글이 위로 오도록 정렬 (id가 클수록 나중에 쓴 글)
-  const result = await pool.query("SELECT * FROM messages ORDER BY id DESC");
-  res.json(result.rows); // 조회 결과는 항상 rows 안에 (배열)
-});
+  try {
+    const { search, sort = "created_at", order = "DESC" } = req.query;
 
-// [POST /messages] 방명록 글 추가
-app.post("/messages", async (req, res) => {
-  const { name, content } = req.body; // 구조 분해 — Day 1 문법이 여기서도
+    const allowedSortFields = {
+      date: "created_at",
+      created_at: "created_at",
+      title: "title",
+      name: "name",
+    };
+    const sortColumn = allowedSortFields[sort] || "created_at";
+    const sortOrder = order.toUpperCase() === "ASC" ? "ASC" : "DESC";
 
-  // $1, $2 = 자리표시자. 값을 SQL 문자열에 직접 붙이지 않는 안전한 방식
-  // RETURNING * = 방금 INSERT된 행(id, created_at 포함)을 그대로 돌려받는다
-  //               → 프론트가 이 응답을 목록에 바로 추가할 수 있음
-  const result = await pool.query(
-    "INSERT INTO messages (name, content) VALUES ($1, $2) RETURNING *",
-    [name, content],
-  );
+    let queryText = "SELECT * FROM messages";
+    const queryParams = [];
 
-  res.status(201).json(result.rows[0]); // 201 = "만들어졌음" (Day 2 상태 코드)
-});
+    if (search) {
+      queryText += " WHERE title ILIKE $1";
+      queryParams.push(`%${search}%`);
+    }
 
-// [DELETE /messages/:id] 방명록 글 삭제 (심화 미션)
-app.delete("/messages/:id", async (req, res) => {
-  // :id는 문자열로 들어온다 — Day 2의 그 함정. pg의 $1 비교는 괜찮지만 습관대로 Number()
-  const id = Number(req.params.id);
+    queryText += ` ORDER BY ${sortColumn} ${sortOrder}`;
 
-  // RETURNING *: 지워진 행이 돌아오면 → 진짜 있던 글
-  //              rows가 비어 있으면 → 그 id의 글이 애초에 없음 (404 판단 근거)
-  const result = await pool.query(
-    "DELETE FROM messages WHERE id = $1 RETURNING *",
-    [id]
-  );
-
-  if (result.rows.length === 0) {
-    return res.status(404).json({ error: "그 글은 없습니다" });
+    const result = await pool.query(queryText, queryParams);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "서버 에러가 발생했습니다." });
   }
-  res.json(result.rows[0]);
 });
 
-const PORT = process.env.PORT || 3000;
+// 2. 게시글 상세 보기 (댓글 포함)
+app.get("/messages/:id", async (req, res) => {
+  try {
+    const id = Number(req.params.id);
 
+    const messageResult = await pool.query(
+      "SELECT * FROM messages WHERE id = $1",
+      [id]
+    );
+
+    if (messageResult.rows.length === 0) {
+      return res.status(404).json({ error: "게시글을 찾을 수 없습니다." });
+    }
+
+    const commentsResult = await pool.query(
+      "SELECT * FROM comments WHERE message_id = $1 ORDER BY created_at ASC",
+      [id]
+    );
+
+    res.json({
+      ...messageResult.rows[0],
+      comments: commentsResult.rows,
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "서버 에러가 발생했습니다." });
+  }
+});
+
+// 3. 게시글 작성
+app.post("/messages", async (req, res) => {
+  try {
+    const { title, name, content } = req.body;
+
+    if (!title || !name || !content) {
+      return res.status(400).json({ error: "제목, 이름, 내용을 모두 입력하세요." });
+    }
+
+    const result = await pool.query(
+      "INSERT INTO messages (title, name, content) VALUES ($1, $2, $3) RETURNING *",
+      [title, name, content]
+    );
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "서버 에러가 발생했습니다." });
+  }
+});
+
+// 4. 댓글 작성
+app.post("/messages/:id/comments", async (req, res) => {
+  try {
+    const messageId = Number(req.params.id);
+    const { name, content } = req.body;
+
+    if (!name || !content) {
+      return res.status(400).json({ error: "이름과 내용을 입력해 주세요." });
+    }
+
+    const result = await pool.query(
+      "INSERT INTO comments (message_id, name, content) VALUES ($1, $2, $3) RETURNING *",
+      [messageId, name, content]
+    );
+
+    res.status(201).json(result.rows[0]);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "서버 에러가 발생했습니다." });
+  }
+});
+
+// Render는 process.env.PORT 주입받아 바인딩합니다.
+const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`방명록 서버 실행 중: http://localhost:${PORT}`);
+  console.log(`Server is running on port ${PORT}`);
 });
